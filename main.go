@@ -51,10 +51,17 @@ func main() {
 	// `plugin-claude --raw-usage` prints the usage response Claude Code's
 	// source returns (no credential in it) and exits; it is how
 	// `aiquota status -o json --raw` shows everything the endpoint says.
-	if len(os.Args) == 2 && os.Args[1] == "--raw-usage" {
+	// `plugin-claude --raw-profile` does the same for the account profile,
+	// the source of the plan (organization.organization_type). It holds no
+	// credential but does hold personal data (email, name, UUIDs).
+	if len(os.Args) == 2 && (os.Args[1] == "--raw-usage" || os.Args[1] == "--raw-profile") {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		b, err := RawUsage(ctx)
+		raw := RawUsage
+		if os.Args[1] == "--raw-profile" {
+			raw = RawProfile
+		}
+		b, err := raw(ctx)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "plugin-claude:", err)
 			os.Exit(1)

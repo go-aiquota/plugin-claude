@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -567,9 +568,114 @@ func TestProfileNeverCalledWithAnExpiredToken(t *testing.T) {
 	}
 }
 
+// ultraProfile is the shape GET /api/oauth/profile returned on 2026-12-05 for
+// an Ultra account: the type is claude_max, the product name is only in
+// plan_display_name.
+const ultraProfile = `{"account":{"has_claude_max":true},"organization":{"organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x","plan_display_name":"Ultra","plan_display_label":"Ultra plan"}}`
+
+func TestUltraIsMaxWithItsDisplayName(t *testing.T) {
+	profileServer(t, 200, ultraProfile)
+	withCred(credWithPlan("max", "profile", 1))
+	snap, err := (Provider{}).FetchQuota(context.Background(), overlayReq())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.PlanKind != "max" || snap.PlanDisplayName != "Ultra" || len(snap.Warnings) != 0 {
+		t.Fatalf("kind %q display %q warnings %v", snap.PlanKind, snap.PlanDisplayName, snap.Warnings)
+	}
+	// max keeps its Weekly Sonnet row: the kind, not the name, drives the rows.
+	var sonnet bool
+	for _, w := range snap.Windows {
+		sonnet = sonnet || w.Label == "Weekly Sonnet"
+	}
+	if !sonnet {
+		t.Error("an Ultra (max) plan lost the Weekly Sonnet row")
+	}
+}
+
+// The name belongs to the profile's plan: on a mismatch it is not attached to
+// the stored plan, which the snapshot still reports.
+func TestDisplayNameWithheldOnMismatch(t *testing.T) {
+	profileServer(t, 200, ultraProfile)
+	withCred(credWithPlan("team", "sign_in", 0))
+	snap, err := (Provider{}).FetchQuota(context.Background(), overlayReq())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.PlanKind != "team" || snap.PlanDisplayName != "" || len(snap.Warnings) != 1 || !strings.Contains(snap.Warnings[0], "plan mismatch") {
+		t.Fatalf("kind %q display %q warnings %v", snap.PlanKind, snap.PlanDisplayName, snap.Warnings)
+	}
+}
+
+func TestNoDisplayNameWhenTheProfileHasNone(t *testing.T) {
+	for _, body := range []string{
+		`{"organization":{"organization_type":"claude_max"}}`,
+		`{"organization":{"organization_type":"something_new","plan_display_name":"Ultra"}}`,
+	} {
+		profileServer(t, 200, body)
+		withCred(credWithPlan("max", "profile", 1))
+		snap, err := (Provider{}).FetchQuota(context.Background(), overlayReq())
+		if err != nil || snap.PlanDisplayName != "" {
+			t.Fatalf("%s: display %q err %v", body, snap.GetPlanDisplayName(), err)
+		}
+	}
+}
+
+func TestDisplayNameMustBeShortAndPrintable(t *testing.T) {
+	for in, want := range map[string]string{
+		"Ultra":                 "Ultra",
+		"  Max 20x  ":           "Max 20x",
+		"Équipe":                "Équipe",
+		"":                      "",
+		"   ":                   "",
+		"Ultra\x1b[31m":         "",
+		"Ul\ntra":               "",
+		"Ultra‮":                "",
+		"\xff":                  "",
+		strings.Repeat("a", 64): strings.Repeat("a", 64),
+		strings.Repeat("a", 65): "",
+	} {
+		if got := cleanDisplayName(in); got != want {
+			t.Errorf("cleanDisplayName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestRawProfileIsTheBodyWithoutTheToken(t *testing.T) {
+	serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/oauth/profile" {
+			_, _ = w.Write([]byte(ultraProfile))
+		}
+	})
+	withCred(credJSON(3600_000, "max"))
+	b, err := RawProfile(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	if !strings.Contains(s, `"plan_display_name": "Ultra"`) || strings.Contains(s, "FAKEFAKE") || strings.Contains(s, "REFRESH") {
+		t.Errorf("raw profile:\n%s", s)
+	}
+}
+
 func FuzzDecodeProfilePlan(f *testing.F) {
 	f.Add([]byte(`{"organization":{"organization_type":"claude_max"}}`))
 	f.Add([]byte(`{"organization":null}`))
 	f.Add([]byte(`[]`))
-	f.Fuzz(func(t *testing.T, b []byte) { _ = decodeProfilePlan(b) })
+	f.Add([]byte(ultraProfile))
+	f.Add([]byte(`{"organization":{"organization_type":"claude_max","plan_display_name":"U\u001b]0;x\u0007"}}`))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		plan, display := decodeProfile(b)
+		if plan != decodeProfilePlan(b) {
+			t.Fatalf("decodeProfile and decodeProfilePlan disagree")
+		}
+		if len(display) > maxDisplayName || display != strings.TrimSpace(display) {
+			t.Fatalf("display %q", display)
+		}
+		for _, r := range display {
+			if !unicode.IsPrint(r) {
+				t.Fatalf("non-printable rune %U in %q", r, display)
+			}
+		}
+	})
 }

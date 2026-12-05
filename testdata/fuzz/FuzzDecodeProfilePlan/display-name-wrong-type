@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"organization\":{\"organization_type\":\"claude_max\",\"plan_display_name\":{\"a\":1}},\"organization\":{\"plan_display_name\":\"   Ultra   \"}}")
