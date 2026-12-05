@@ -63,6 +63,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -85,6 +87,7 @@ const (
 
 	claudeCodeHost = "api.anthropic.com"
 	usagePath      = "/api/oauth/usage"
+	profilePath    = "/api/oauth/profile"
 	oauthBeta      = "oauth-2025-04-20"
 	claudeCodeUA   = "claude-code/2.1.319"
 
@@ -565,7 +568,7 @@ func windowNotes(u oauthUsage) []string {
 func checkAPIBase() (*url.URL, error) {
 	u, err := url.Parse(apiBase)
 	if err != nil || u.Scheme != "https" {
-		return nil, status.Error(codes.Internal, "usage endpoint is not an https URL")
+		return nil, status.Error(codes.Internal, "the Claude API base is not an https URL")
 	}
 	if !allowAnyHost && u.Hostname() != claudeCodeHost {
 		return nil, status.Error(codes.Internal, "refusing to send a Claude Code token to a host other than "+claudeCodeHost)
@@ -586,6 +589,12 @@ type usageFetch struct {
 // fetchUsageBody reads the credential and GETs the usage endpoint. Every
 // error is redacted of the token.
 func fetchUsageBody(ctx context.Context) (*usageFetch, error) {
+	return fetchOAuthBody(ctx, usagePath, "usage")
+}
+
+// fetchOAuthBody reads the credential and GETs one OAuth endpoint (path) of
+// the API base; what names it in errors. Every error is redacted of the token.
+func fetchOAuthBody(ctx context.Context, path, what string) (*usageFetch, error) {
 	raw, err := readCredential(ctx)
 	if err != nil {
 		return nil, err
@@ -609,9 +618,9 @@ func fetchUsageBody(ctx context.Context) (*usageFetch, error) {
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String()+usagePath, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String()+path, nil)
 	if err != nil {
-		return nil, fail(codes.Internal, "building the usage request: %v", err)
+		return nil, fail(codes.Internal, "building the %s request: %v", what, err)
 	}
 	login.token.Reveal(func(v string) { req.Header.Set("Authorization", "Bearer "+v) })
 	req.Header.Set("anthropic-beta", oauthBeta)
@@ -620,25 +629,25 @@ func fetchUsageBody(ctx context.Context) (*usageFetch, error) {
 
 	resp, err := claudeCodeClient().Do(req)
 	if err != nil {
-		return nil, fail(codes.Unavailable, "usage request failed: %v", err)
+		return nil, fail(codes.Unavailable, "%s request failed: %v", what, err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUsageBody+1))
 	if err != nil {
-		return nil, fail(codes.Unavailable, "reading the usage response: %v", err)
+		return nil, fail(codes.Unavailable, "reading the %s response: %v", what, err)
 	}
 	if len(body) > maxUsageBody {
-		return nil, fail(codes.ResourceExhausted, "usage response larger than %d bytes, refused", maxUsageBody)
+		return nil, fail(codes.ResourceExhausted, "%s response larger than %d bytes, refused", what, maxUsageBody)
 	}
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		return nil, fail(codes.FailedPrecondition, "token rejected (%d): open Claude Code so it renews its login", resp.StatusCode)
 	case resp.StatusCode == http.StatusTooManyRequests:
-		return nil, fail(codes.Unavailable, "the usage endpoint is rate limited (Retry-After %q)", resp.Header.Get("Retry-After"))
+		return nil, fail(codes.Unavailable, "the %s endpoint is rate limited (Retry-After %q)", what, resp.Header.Get("Retry-After"))
 	case resp.StatusCode >= 300 && resp.StatusCode < 400:
 		return nil, fail(codes.Unavailable, "unexpected redirect (%d) refused", resp.StatusCode)
 	case resp.StatusCode != http.StatusOK:
-		return nil, fail(codes.Unavailable, "usage request returned %d", resp.StatusCode)
+		return nil, fail(codes.Unavailable, "%s request returned %d", what, resp.StatusCode)
 	}
 	return &usageFetch{body: body, login: login, base: base, red: red}, nil
 }
@@ -647,13 +656,26 @@ func fetchUsageBody(ctx context.Context) (*usageFetch, error) {
 // returned it, indented, for a person to see everything Claude returns. The
 // body holds no credential; the token is never part of the output.
 func RawUsage(ctx context.Context) ([]byte, error) {
-	f, err := fetchUsageBody(ctx)
+	return rawOAuth(ctx, usagePath, "usage")
+}
+
+// RawProfile is `plugin-claude --raw-profile`: the account profile
+// (GET /api/oauth/profile) as the endpoint returned it, indented. It is the
+// source of the plan Claude Code reconciles its stored subscriptionType from,
+// so it shows the organization_type a new plan arrives under before
+// profilePlans knows it. The body holds no credential.
+func RawProfile(ctx context.Context) ([]byte, error) {
+	return rawOAuth(ctx, profilePath, "profile")
+}
+
+func rawOAuth(ctx context.Context, path, what string) ([]byte, error) {
+	f, err := fetchOAuthBody(ctx, path, what)
 	if err != nil {
 		return nil, err
 	}
 	var buf bytes.Buffer
 	if err := json.Indent(&buf, f.body, "", "  "); err != nil {
-		return nil, errors.New("usage response is not JSON")
+		return nil, errors.New(what + " response is not JSON")
 	}
 	buf.WriteByte('\n')
 	return buf.Bytes(), nil
@@ -681,9 +703,11 @@ func fetchClaudeCode(ctx context.Context, accountLabel string, overlay bool) (*q
 		snap.Windows = allWindows(usage)
 		snap.Warnings = append(snap.Warnings, windowNotes(usage)...)
 	}
-	if note := planNote(ctx, login, base, red); note != "" {
+	note, display := planNote(ctx, login, base, red)
+	if note != "" {
 		snap.Warnings = append(snap.Warnings, note)
 	}
+	snap.PlanDisplayName = display
 	if len(login.scopes) > 0 && !contains(login.scopes, "user:profile") {
 		snap.Warnings = append(snap.Warnings, "the Claude Code login lacks the user:profile scope; plan usage may be unavailable")
 	}
@@ -699,17 +723,55 @@ var profilePlans = map[string]string{
 	"claude_team":       "team",
 }
 
+// maxDisplayName bounds the plan's display name: it is a product name
+// ("Ultra"), and a longer value is not one.
+const maxDisplayName = 64
+
 // decodeProfilePlan extracts the plan ("" if unknown) from a profile body.
 func decodeProfilePlan(body []byte) string {
+	plan, _ := decodeProfile(body)
+	return plan
+}
+
+// decodeProfile extracts the plan ("" if unknown) and the plan's display name
+// (organization.plan_display_name, e.g. "Ultra" for a claude_max account on
+// the max-20x tier; "" if absent or not a short printable name) from a
+// profile body.
+//
+// The display name is decoded on its own, from the raw value: a malformed name
+// (a number, an object) must cost the name only, never the plan, or the
+// mismatch check planNote runs on the plan would fall silent.
+func decodeProfile(body []byte) (plan, display string) {
 	var p struct {
 		Organization struct {
-			Type string `json:"organization_type"`
+			Type    string          `json:"organization_type"`
+			Display json.RawMessage `json:"plan_display_name"`
 		} `json:"organization"`
 	}
 	if len(body) > maxUsageBody || json.Unmarshal(body, &p) != nil {
+		return "", ""
+	}
+	var name string
+	if json.Unmarshal(p.Organization.Display, &name) != nil {
+		name = ""
+	}
+	return profilePlans[p.Organization.Type], cleanDisplayName(name)
+}
+
+// cleanDisplayName keeps a display name only when it is short and printable:
+// it is shown on a terminal and in a status bar, so a control character (an
+// escape sequence) or a page of text is dropped, not shown.
+func cleanDisplayName(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || len(s) > maxDisplayName || !utf8.ValidString(s) {
 		return ""
 	}
-	return profilePlans[p.Organization.Type]
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			return ""
+		}
+	}
+	return s
 }
 
 // planNote compares the plan Claude Code STORED with the account's live
@@ -719,7 +781,11 @@ func decodeProfilePlan(body []byte) string {
 // rewrites when it re-reads the profile or on a new sign-in (a token refresh
 // carries it forward unchanged: extension.js doRefreshOAuthToken), so right
 // after a plan change it can be stale. Nothing is cached.
-func planNote(ctx context.Context, login claudeCodeLogin, base *url.URL, red *redact.Redactor) string {
+//
+// display is the profile's plan_display_name ("Ultra"), returned only when the
+// profile CONFIRMS the stored plan: the name belongs to the profile's plan,
+// and naming a stored "team" login "Ultra" would contradict the Plan row.
+func planNote(ctx context.Context, login claudeCodeLogin, base *url.URL, red *redact.Redactor) (note, display string) {
 	stored := login.plan
 	if stored == "" {
 		stored = "unknown"
@@ -732,9 +798,9 @@ func planNote(ctx context.Context, login claudeCodeLogin, base *url.URL, red *re
 	if src == "" {
 		src = "unrecorded source"
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String()+"/api/oauth/profile", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String()+profilePath, nil)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	login.token.Reveal(func(v string) { req.Header.Set("Authorization", "Bearer "+v) })
 	req.Header.Set("anthropic-beta", oauthBeta)
@@ -742,18 +808,21 @@ func planNote(ctx context.Context, login claudeCodeLogin, base *url.URL, red *re
 	req.Header.Set("Cache-Control", "no-cache")
 	resp, err := claudeCodeClient().Do(req)
 	if err != nil {
-		return red.String(fmt.Sprintf("plan %q is the stored login's (%s, %s); the account profile could not be read to confirm it", stored, src, since))
+		return red.String(fmt.Sprintf("plan %q is the stored login's (%s, %s); the account profile could not be read to confirm it", stored, src, since)), ""
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUsageBody+1))
 	if err != nil || resp.StatusCode != http.StatusOK {
-		return fmt.Sprintf("plan %q is the stored login's (%s, %s); the account profile could not be read to confirm it (HTTP %d)", stored, src, since, resp.StatusCode)
+		return fmt.Sprintf("plan %q is the stored login's (%s, %s); the account profile could not be read to confirm it (HTTP %d)", stored, src, since, resp.StatusCode), ""
 	}
-	live := decodeProfilePlan(body)
-	if live == "" || live == login.plan {
-		return ""
+	live, name := decodeProfile(body)
+	if live == "" {
+		return "", ""
 	}
-	return fmt.Sprintf("plan mismatch: Claude Code's stored login says %q (%s, %s) but the account profile says %q; Claude Code has not refreshed its stored plan (it does on its next profile check or a new sign-in)", stored, src, since, live)
+	if live == login.plan {
+		return "", name
+	}
+	return fmt.Sprintf("plan mismatch: Claude Code's stored login says %q (%s, %s) but the account profile says %q; Claude Code has not refreshed its stored plan (it does on its next profile check or a new sign-in)", stored, src, since, live), ""
 }
 
 func contains(ss []string, s string) bool {

@@ -13,7 +13,7 @@ module github.com/go-aiquota/plugin-claude
 go 1.27.3
 
 require (
-	github.com/go-aiquota/proto v0.0.0-20261101015222-ed7100b4df3c
+	github.com/go-aiquota/proto v0.1.0
 	github.com/go-browserhttp/browserhttp v0.3.1
 	github.com/hashicorp/go-plugin v1.8.0
 	google.golang.org/grpc v1.85.0

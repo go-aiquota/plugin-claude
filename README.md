@@ -49,13 +49,29 @@ reported as `token expired, open Claude Code`.
   the panel's rows (below), for the equality check against the extension.
   `plugin-claude --raw-usage` prints the response body, indented (it holds no
   credential), and exits: `aiquota status -o json --raw` runs it.
+- **Plan.** `PlanKind` is the stored login's `subscriptionType` (`max`,
+  `team`, `pro`…), as the panel shows it; logic such as the `Weekly Sonnet`
+  row branches on it. Each fetch also reads `GET /api/oauth/profile` (same
+  host and headers): when its `organization_type` disagrees with the stored
+  plan, a snapshot warning says so; an unknown type makes no claim. When it
+  agrees, the profile's `plan_display_name` becomes `PlanDisplayName` — an
+  **Ultra** subscription is `organization_type: claude_max`, tier
+  `default_claude_max_20x`, display name `Ultra`, so it is `PlanKind: max`,
+  `PlanDisplayName: Ultra`. The name is kept only when it is at most 64 bytes
+  of printable UTF-8 (no escape sequence reaches a terminal).
+  `plugin-claude --raw-profile` prints the profile body, indented, and exits.
+  It holds no credential, but it does hold the account's personal data (email,
+  name, account and organization UUIDs): keep only the `organization` plan
+  fields before pasting it into an issue. A `plan_display_name` that is not a
+  string costs the name only, never the plan check.
 - The overlay view's rows and labels as the panel (webview `WDn`): `Session (5hr)`,
   `Weekly (7 day)`, `Weekly Sonnet` (max/team/unknown plans), then
   `Weekly <model>` per model-scoped limit; a null window is not shown.
   Known approximation: the panel filters model-scoped rows through a remote
   allowlist (`tengu_usage_overage_included_models`) that this plugin cannot
   read, so it shows every model-scoped limit other than Sonnet/Opus.
-- Fuzz targets: `FuzzDecodeUsage`, `FuzzDecodeCredential`.
+- Fuzz targets: `FuzzDecodeUsage`, `FuzzDecodeCredential`,
+  `FuzzDecodeProfilePlan`.
 
 ## What it calls (claude.ai cookie source, the fallback)
 
