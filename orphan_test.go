@@ -98,7 +98,10 @@ func TestPluginExitsWhenHostPidDiffers(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(exe, "-test.run=^TestMain$")
-	cmd.Env = append(os.Environ(), reexecEnv+"=1", hostPIDEnv+"="+strconv.Itoa(os.Getpid()+1))
+	// Without go-plugin's magic cookie the plugin would refuse to start and
+	// exit by itself, proving nothing.
+	cmd.Env = append(os.Environ(), reexecEnv+"=1", hostPIDEnv+"="+strconv.Itoa(os.Getpid()+1),
+		plugin.Handshake.MagicCookieKey+"="+plugin.Handshake.MagicCookieValue)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
