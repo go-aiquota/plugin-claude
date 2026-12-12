@@ -10,12 +10,27 @@ import (
 	"time"
 )
 
-// watchParent returns when the parent process has changed: on Linux and macOS
-// a child whose parent dies is reparented (to init or a subreaper), so
-// os.Getppid differs from the value read at start.
-func watchParent() {
+// parentPollInterval is how often the Unix watcher looks at os.Getppid. A
+// dead host is noticed within one interval; the cost is one syscall.
+const parentPollInterval = 500 * time.Millisecond
+
+// newWatcher reads the parent pid now. gone reports a parent that is already
+// dead: the pid the host passed (want, when > 0) differs from the actual
+// parent, or, with no pid passed, the parent is already init (pid 1; a host
+// that is itself pid 1, as in a container, needs to pass AIQUOTA_HOST_PID=1).
+// Otherwise wait returns when the parent changes: on Linux and macOS a child
+// whose parent dies is reparented (to init or a subreaper).
+func newWatcher(want int) (wait func(), gone bool) {
 	ppid := os.Getppid()
-	for os.Getppid() == ppid {
-		time.Sleep(parentPollInterval)
+	if want > 0 && ppid != want {
+		return nil, true
 	}
+	if want == 0 && ppid == 1 {
+		return nil, true
+	}
+	return func() {
+		for os.Getppid() == ppid {
+			time.Sleep(parentPollInterval)
+		}
+	}, false
 }

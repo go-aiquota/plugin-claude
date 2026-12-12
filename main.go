@@ -73,6 +73,6 @@ func main() {
 	hcplugin.Serve(&hcplugin.ServeConfig{
 		HandshakeConfig: plugin.Handshake,
 		Plugins:         plugin.Map(&Provider{}),
-		GRPCServer:      hcplugin.DefaultGRPCServer,
+		GRPCServer:      newGRPCServer,
 	})
 }
