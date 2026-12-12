@@ -24,6 +24,9 @@ import (
 const reexecEnv = "PLUGIN_CLAUDE_TEST_SERVE"
 
 func TestMain(m *testing.M) {
+	if os.Getenv(hostEnv) == "1" {
+		hostMain() // never returns: the helper host of the orphan test
+	}
 	if os.Getenv(reexecEnv) == "1" {
 		main() // the real subprocess entrypoint, completely unmodified
 		return
