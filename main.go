@@ -69,9 +69,10 @@ func main() {
 		_, _ = os.Stdout.Write(b)
 		return
 	}
+	exitWhenParentDies()
 	hcplugin.Serve(&hcplugin.ServeConfig{
 		HandshakeConfig: plugin.Handshake,
 		Plugins:         plugin.Map(&Provider{}),
-		GRPCServer:      hcplugin.DefaultGRPCServer,
+		GRPCServer:      newGRPCServer,
 	})
 }
